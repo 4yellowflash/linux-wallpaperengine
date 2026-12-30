@@ -11,6 +11,9 @@
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+#include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace WallpaperEngine;
@@ -34,6 +37,7 @@ public:
 
     [[nodiscard]] const Image& getImage () const;
     [[nodiscard]] glm::vec2 getSize () const;
+    [[nodiscard]] bool getAttachmentTransform (const std::string& name, glm::vec3& outOrigin, float& outAngle) const;
 
     [[nodiscard]] GLuint getSceneSpacePosition () const;
     [[nodiscard]] GLuint getCopySpacePosition () const;
@@ -76,16 +80,53 @@ protected:
     [[nodiscard]] static ResolvedTransform localTransform (const WallpaperEngine::Data::Model::Object& object);
 
 private:
+    struct PuppetBone {
+	int32_t parent = -1;
+	glm::mat4 bindLocal = glm::mat4 (1.0f);
+	glm::mat4 invBindWorld = glm::mat4 (1.0f);
+	glm::mat4 restLocal = glm::mat4 (1.0f);
+	glm::vec3 restPos = glm::vec3 (0.0f);
+	glm::vec3 restRot = glm::vec3 (0.0f);
+	glm::vec3 restScale = glm::vec3 (1.0f);
+    };
+
+    struct PuppetKeyframe {
+	glm::vec3 pos = glm::vec3 (0.0f);
+	glm::vec3 rot = glm::vec3 (0.0f);
+	glm::vec3 scale = glm::vec3 (1.0f);
+    };
+
+    struct PuppetAnimation {
+	int id = 0;
+	std::string mode; // "loop", "mirror", "single"
+	float fps = 30.0f;
+	uint32_t frameCount = 0;
+	std::vector<std::vector<PuppetKeyframe>> boneTracks; // [bone][frame]
+	std::vector<uint8_t> boneTrackMuted;		     // [bone], non-zero if track is disabled/muted
+	std::vector<std::vector<float>> boneAlphaTracks;     // [bone][frame], empty if hasExtra == 0
+    };
+
+    struct PuppetAttachment {
+	std::string name;
+	uint16_t boneIndex = 0;
+	glm::mat4 localMatrix = glm::mat4 (1.0f);
+    };
+
     bool loadPuppetMesh (const glm::vec2& size);
+    void parsePuppetSkeletonAndAnimations (const std::vector<char>& data, size_t mdlsOffset);
+    void updatePuppetAnimation (const glm::vec2& size);
     void updatePuppetPositionBuffer (const glm::vec2& size);
+    void updateColor4 ();
     void setupPuppetGeometryCallback (Effects::CPass* pass) const;
     ResolvedTransform updateGeometryBuffers ();
+    void applyParallaxOrigin (glm::vec3& origin, float sceneWidth, float sceneHeight) const;
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
     void updateScenePosition (
 	const glm::vec3& origin, const glm::vec2& size, const glm::vec3& scale, float sceneWidth, float sceneHeight
     );
     void uploadGeometryBuffers (const glm::vec2& size);
     [[nodiscard]] bool shouldRenderFinalPass (bool isLastPass) const;
+    [[nodiscard]] bool isEffectivelyVisible () const;
     bool configurePassTarget (
 	Effects::CPass* pass, std::shared_ptr<const CFBO>& drawTo,
 	const std::shared_ptr<const TextureProvider>& asInput, std::shared_ptr<const TextureProvider>& effectInput,
@@ -103,6 +144,15 @@ private:
     GLsizei m_puppetIndexCount = 0;
     bool m_hasPuppetMesh = false;
     std::vector<GLfloat> m_puppetRawPositions = {};
+    std::vector<glm::uvec4> m_puppetBoneIndices = {};
+    std::vector<glm::vec4> m_puppetBoneWeights = {};
+    std::vector<GLushort> m_puppetRawIndices = {};
+    std::vector<PuppetBone> m_puppetBones = {};
+    std::vector<PuppetAnimation> m_puppetAnimations = {};
+    std::vector<PuppetAttachment> m_puppetAttachments = {};
+    std::vector<glm::mat4> m_puppetWorldAnim = {};
+    glm::vec3 m_lastScale = glm::vec3 (1.0f);
+    bool m_puppetIndicesFiltered = false;
 
     glm::mat4 m_modelViewProjectionScreen = {};
     glm::mat4 m_modelViewProjectionPass = {};
@@ -113,6 +163,9 @@ private:
 
     glm::mat4 m_modelMatrix = {};
     glm::mat4 m_viewProjectionMatrix = {};
+    glm::mat4 m_copyWorldModelMatrix = glm::mat4 (1.0f);
+    glm::mat4 m_copyWorldViewProjectionMatrix = glm::mat4 (1.0f);
+    glm::mat4 m_identityMatrix = glm::mat4 (1.0f);
 
     std::shared_ptr<const CFBO> m_mainFBO = nullptr;
     std::shared_ptr<const CFBO> m_subFBO = nullptr;
@@ -127,6 +180,7 @@ private:
     glm::vec4 m_pos = {};
     glm::vec3 m_sceneCenter = {};
     glm::vec2 m_size = {};
+    glm::vec4 m_color4 = glm::vec4 (1.0f);
 
     bool m_initialized = false;
 

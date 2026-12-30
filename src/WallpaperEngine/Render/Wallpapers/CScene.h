@@ -44,6 +44,8 @@ public:
 
     [[nodiscard]] const std::vector<CObject*>& getObjectsByRenderOrder () const;
     [[nodiscard]] const CObject* getObject (int id) const;
+    [[nodiscard]] const glm::vec3* getLightsPosition () const;
+    [[nodiscard]] const glm::vec4* getLightsColorPremultiplied () const;
 
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
@@ -55,6 +57,7 @@ private:
     Render::CObject* createObject (const Object& object);
     Render::CObject* dispatchObjectType (const Object& object);
     void addObjectToRenderOrder (const Object& object);
+    void updateLights ();
 
     std::unique_ptr<Scripting::ScriptEngine> m_scriptEngine;
     std::unique_ptr<Camera> m_camera;
@@ -71,5 +74,10 @@ private:
     std::shared_ptr<const CFBO> _rt_8FrameBuffer = nullptr;
     std::shared_ptr<const CFBO> _rt_Bloom = nullptr;
     std::shared_ptr<const CFBO> _rt_shadowAtlas = nullptr;
+    glm::vec3 m_lightsPosition[4] = { { 0.0f, 0.0f, 1000.0f },
+				      { 0.0f, 0.0f, 1000.0f },
+				      { 0.0f, 0.0f, 1000.0f },
+				      { 0.0f, 0.0f, 1000.0f } };
+    glm::vec4 m_lightsColorPremultiplied[3] = { glm::vec4 (0.0f), glm::vec4 (0.0f), glm::vec4 (0.0f) };
 };
 } // namespace WallpaperEngine::Render::Wallpaper

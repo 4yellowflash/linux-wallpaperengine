@@ -72,6 +72,7 @@ CScene::CScene (
 
     // TODO: CONVERSION
     this->m_camera->setOrthogonalProjection (width, height);
+    this->updateLights ();
 
     // setup framebuffers here as they're required for the scene setup
     this->setupFramebuffers ();
@@ -234,6 +235,8 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
 	renderObject = new Objects::CSound (*this, *object.as<Sound> ());
     } else if (object.is<Text> ()) {
 	renderObject = new Objects::CText (*this, *object.as<Text> ());
+    } else if (object.is<Light> ()) {
+	renderObject = new CObject (*this, object);
     } else if (object.is<Particle> ()) {
 	const auto& particleData = *object.as<Particle> ();
 
@@ -322,6 +325,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
     // run a tick in the javascript logic
     this->getScriptEngine ().tick ();
+    this->updateLights ();
 
     // update main textures for images
     for (const auto& cur : this->m_objectsByRenderOrder) {
@@ -429,3 +433,47 @@ const CObject* CScene::getObject (int id) const {
     const auto object = this->m_objects.find (id);
     return object == this->m_objects.end () ? nullptr : object->second;
 }
+
+void CScene::updateLights () {
+    for (int i = 0; i < 4; ++i) {
+	this->m_lightsPosition[i] = glm::vec3 (0.0f, 0.0f, 1000.0f);
+    }
+    for (int i = 0; i < 3; ++i) {
+	this->m_lightsColorPremultiplied[i] = glm::vec4 (0.0f);
+    }
+
+    const float sceneWidth = static_cast<float> (this->m_camera->getWidth ());
+    const float sceneHeight = static_cast<float> (this->m_camera->getHeight ());
+    int idx = 0;
+
+    for (const auto& object : this->getScene ().objects) {
+	if (idx >= 4 || !object->is<Light> ()) {
+	    continue;
+	}
+	const auto* light = object->as<Light> ();
+	if (!light->visible->value->getBool ()) {
+	    continue;
+	}
+
+	const glm::vec3 origin = light->origin->value->getVec3 ();
+	this->m_lightsPosition[idx] = glm::vec3 (origin.x - sceneWidth / 2.0f, sceneHeight / 2.0f - origin.y, origin.z);
+
+	const float radius = light->radius->value->getFloat ();
+	const glm::vec3 premul
+	    = light->color->value->getVec3 () * light->intensity->value->getFloat () * radius * radius;
+	if (idx < 3) {
+	    this->m_lightsColorPremultiplied[idx].x = premul.r;
+	    this->m_lightsColorPremultiplied[idx].y = premul.g;
+	    this->m_lightsColorPremultiplied[idx].z = premul.b;
+	} else {
+	    this->m_lightsColorPremultiplied[0].w = premul.r;
+	    this->m_lightsColorPremultiplied[1].w = premul.g;
+	    this->m_lightsColorPremultiplied[2].w = premul.b;
+	}
+	++idx;
+    }
+}
+
+const glm::vec3* CScene::getLightsPosition () const { return this->m_lightsPosition; }
+
+const glm::vec4* CScene::getLightsColorPremultiplied () const { return this->m_lightsColorPremultiplied; }
