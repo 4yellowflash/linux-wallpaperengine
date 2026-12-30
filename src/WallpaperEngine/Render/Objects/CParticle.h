@@ -72,6 +72,8 @@ struct ParticleInstance {
     } initial;
 
     bool alive { false };
+    int32_t staticSlot { -1 };
+    float followTimer { 0.0f };
 
     // Get normalized lifetime position (0.0 to 1.0)
     float getLifetimePos () const { return lifetime > 0.0f ? (age / lifetime) : 1.0f; }
@@ -163,6 +165,18 @@ protected:
     // Rendering
     void renderSprites ();
     void renderRope ();
+    void renderOnly ();
+    void setupChildren ();
+    void configureAsStaticGroup (std::vector<glm::vec3> spawnOffsets, int depth);
+    void configureAsEventFollow (uint32_t parentMaxParticles, int depth);
+    void updateEventFollow (
+        std::vector<ParticleInstance>& parentParticles, uint32_t parentCount, float dt, const glm::vec3& followOffset
+    );
+    void emitSingleParticleAt (
+        const glm::vec3& basePos, int32_t slotIndex, const glm::vec3& initialVelocity = glm::vec3 (0.0f)
+    );
+    void setPrewarming (bool prewarming);
+    void resizeParticleBuffers (uint32_t newMax);
     void setupPass ();
     void setupGeometryCallbacks ();
     void setupParticleUniforms ();
@@ -258,6 +272,20 @@ private:
 
     // Random number generator
     std::mt19937 m_rng;
+
+    struct ChildSystem {
+	std::unique_ptr<Particle> model;
+	std::unique_ptr<CParticle> system;
+	bool isEventFollow = false;
+	glm::vec3 followOffset { 0.0f };
+    };
+    std::vector<ChildSystem> m_children;
+    int m_childDepth { 0 };
+    bool m_isEventFollow { false };
+    bool m_prewarming { false };
+    std::vector<glm::vec3> m_staticSpawnOffsets;
+    std::vector<float> m_staticSlotTimers;
+    uint32_t m_slotMaxParticles { 0 };
 
     bool m_initialized { false };
 };

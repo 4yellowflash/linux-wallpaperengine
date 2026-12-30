@@ -120,7 +120,7 @@ CTexture::~CTexture () {
 }
 
 void CTexture::setupResolution () {
-    if (this->isAnimated ()) {
+    if (this->isAnimated () && !this->m_header->hasSpritesheet ()) {
 	this->m_resolution = { this->m_header->textureWidth, this->m_header->textureHeight, this->m_header->gifWidth,
 			       this->m_header->gifHeight };
     } else {

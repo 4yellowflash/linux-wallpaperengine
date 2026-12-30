@@ -1,6 +1,7 @@
 #include "CParticle.h"
 
 #include "WallpaperEngine/Data/Model/Property.h"
+#include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Maths.h"
 #include "WallpaperEngine/Render/Utils/NoiseUtils.h"
@@ -83,6 +84,7 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
 }
 
 CParticle::~CParticle () {
+    m_children.clear ();
     delete m_pass;
 
     if (m_vao != 0) {
@@ -141,7 +143,9 @@ void CParticle::setup () {
     setupEmitters ();
     setupInitializers ();
     setupOperators ();
-    setupPass ();
+    if (!m_particle.renderers.empty () && m_particle.material != nullptr) {
+	setupPass ();
+    }
 
     // Setup control points (max 8)
     m_controlPoints.resize (8);
@@ -167,6 +171,187 @@ void CParticle::setup () {
     }
 
     m_initialized = true;
+    setupChildren ();
+}
+
+void CParticle::resizeParticleBuffers (uint32_t newMax) {
+    m_maxParticles = std::max<uint32_t> (1, newMax);
+    m_particles.resize (m_maxParticles);
+    if (m_useRopeRenderer) {
+	const int subdivision = std::max (1, m_ropeSubdivision);
+	const int maxSubSegments = std::max (1, static_cast<int> (m_maxParticles - 1)) * subdivision;
+	m_vertices.resize (maxSubSegments * 4 * ROPE_FLOATS_PER_VERTEX);
+	m_indices.resize (maxSubSegments * 6);
+    } else {
+	m_vertices.resize (m_maxParticles * 4 * SPRITE_FLOATS_PER_VERTEX);
+	m_indices.resize (m_maxParticles * 6);
+    }
+}
+
+void CParticle::configureAsStaticGroup (std::vector<glm::vec3> spawnOffsets, int depth) {
+    m_childDepth = depth;
+    m_staticSpawnOffsets = std::move (spawnOffsets);
+    m_slotMaxParticles = (m_maxParticles > 0) ? m_maxParticles : 1;
+    const uint32_t totalMax = std::min<uint32_t> (
+	m_slotMaxParticles * std::max<uint32_t> (1, static_cast<uint32_t> (m_staticSpawnOffsets.size ())), 4096u
+    );
+    resizeParticleBuffers (totalMax);
+    m_staticSlotTimers.resize (m_staticSpawnOffsets.size (), 0.0f);
+    if (m_staticSpawnOffsets.size () > 1) {
+	for (auto& t : m_staticSlotTimers) {
+	    t = -WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 14.0f);
+	}
+    }
+}
+
+void CParticle::configureAsEventFollow (uint32_t parentMaxParticles, int depth) {
+    m_childDepth = depth;
+    m_isEventFollow = true;
+    const uint32_t targetMax = std::min<uint32_t> (
+	m_maxParticles * std::max<uint32_t> (1, parentMaxParticles), 4096u
+    );
+    resizeParticleBuffers (targetMax);
+}
+
+void CParticle::setupChildren () {
+    if (m_childDepth >= 4 || m_particle.children.empty ()) {
+	return;
+    }
+
+    const auto& project = getScene ().getScene ().project;
+
+    struct StaticGroup {
+	std::string file;
+	glm::vec3 scale;
+	glm::vec3 angles;
+	std::vector<glm::vec3> offsets;
+    };
+    std::vector<StaticGroup> staticGroups;
+
+    for (const auto& child : m_particle.children) {
+	if (child.particleFile.empty ()) {
+	    continue;
+	}
+	const glm::vec3 flippedOffset (child.origin.x, -child.origin.y, child.origin.z);
+
+	if (child.type.empty () || child.type == "static") {
+	    auto it = std::find_if (staticGroups.begin (), staticGroups.end (), [&child] (const StaticGroup& g) {
+		return g.file == child.particleFile && g.scale == child.scale && g.angles == child.angles;
+	    });
+	    if (it == staticGroups.end ()) {
+		staticGroups.push_back (StaticGroup {
+		    .file = child.particleFile,
+		    .scale = child.scale,
+		    .angles = child.angles,
+		    .offsets = { flippedOffset },
+		});
+	    } else {
+		it->offsets.push_back (flippedOffset);
+	    }
+	} else if (child.type == "eventfollow") {
+	    auto model = WallpaperEngine::Data::Parsers::ObjectParser::parseChildParticle (
+		child.particleFile, m_particle, project, child.scale, child.angles
+	    );
+	    if (!model || !model->material) {
+		continue;
+	    }
+	    auto sys = std::make_unique<CParticle> (getScene (), *model);
+	    sys->configureAsEventFollow (m_maxParticles, m_childDepth + 1);
+	    sys->setup ();
+	    m_children.push_back (ChildSystem {
+		.model = std::move (model),
+		.system = std::move (sys),
+		.isEventFollow = true,
+		.followOffset = flippedOffset,
+	    });
+	}
+    }
+
+    for (auto& group : staticGroups) {
+	auto model = WallpaperEngine::Data::Parsers::ObjectParser::parseChildParticle (
+	    group.file, m_particle, project, group.scale, group.angles
+	);
+	if (!model || !model->material) {
+	    continue;
+	}
+	const bool shouldPrewarm = group.offsets.size () > 1;
+	auto sys = std::make_unique<CParticle> (getScene (), *model);
+	sys->configureAsStaticGroup (std::move (group.offsets), m_childDepth + 1);
+	sys->setup ();
+	if (shouldPrewarm) {
+	    sys->setPrewarming (true);
+	    for (int step = 0; step < 120; ++step) {
+		sys->update (0.1f);
+	    }
+	    sys->setPrewarming (false);
+	}
+	m_children.push_back (ChildSystem {
+	    .model = std::move (model),
+	    .system = std::move (sys),
+	    .isEventFollow = false,
+	    .followOffset = glm::vec3 (0.0f),
+	});
+    }
+}
+
+void CParticle::setPrewarming (bool prewarming) {
+    m_prewarming = prewarming;
+    for (auto& child : m_children) {
+	child.system->setPrewarming (prewarming);
+    }
+}
+
+void CParticle::emitSingleParticleAt (
+    const glm::vec3& basePos, int32_t slotIndex, const glm::vec3& initialVelocity
+) {
+    if (m_particleCount >= m_particles.size ()) {
+	return;
+    }
+    auto& p = m_particles[m_particleCount];
+    p.position = basePos;
+    p.velocity = initialVelocity;
+    p.acceleration = glm::vec3 (0.0f);
+    p.rotation = glm::vec3 (0.0f);
+    p.angularVelocity = glm::vec3 (0.0f);
+    p.angularAcceleration = glm::vec3 (0.0f);
+
+    p.color = glm::vec3 (1.0f) * m_particle.instanceOverride.colorn->value->getVec3 ();
+    p.alpha = 1.0f * m_particle.instanceOverride.alpha->value->getFloat ();
+    p.size = 20.0f * m_particle.instanceOverride.size->value->getFloat ();
+    p.lifetime = 1.0f * m_particle.instanceOverride.lifetime->value->getFloat ();
+    p.age = 0.0f;
+    p.alive = true;
+    p.frame = -1.0f;
+    p.staticSlot = slotIndex;
+    p.followTimer = 0.0f;
+
+    p.initial.color = p.color;
+    p.initial.alpha = p.alpha;
+    p.initial.size = p.size;
+    p.initial.lifetime = p.lifetime;
+
+    p.oscillateAlpha = {};
+    p.oscillateSize = {};
+    p.oscillatePosition = {};
+
+    for (auto& init : m_initializers) {
+	init (p);
+    }
+
+    m_particleCount++;
+}
+
+void CParticle::renderOnly () {
+    if (m_particleCount > 0 && m_particle.material && !m_particle.renderers.empty () && m_pass != nullptr) {
+	if (m_useRopeRenderer) {
+	    renderRope ();
+	} else {
+	    renderSprites ();
+	}
+    }
+    for (auto& child : m_children) {
+	child.system->renderOnly ();
+    }
 }
 
 void CParticle::render () {
@@ -177,13 +362,7 @@ void CParticle::render () {
     // Initialize time on first render to avoid huge dt spike
     if (m_time == 0.0) {
 	m_time = g_Time;
-	// Skip update on first frame to avoid weird initial burst
-	// This ensures all particles start from a clean state
-	if (m_useRopeRenderer) {
-	    renderRope ();
-	} else {
-	    renderSprites ();
-	}
+	renderOnly ();
 	return;
     }
 
@@ -192,20 +371,11 @@ void CParticle::render () {
     m_time = g_Time;
 
     if (dt > 0.0f) {
-	// Cap dt to prevent simulation instability
-	// Also provides more consistent behavior across different FPS
 	dt = std::min (dt, 0.1f);
 	update (dt);
     }
 
-    // Render particles
-    if (m_particleCount > 0 && m_particle.material) {
-	if (m_useRopeRenderer) {
-	    renderRope ();
-	} else {
-	    renderSprites ();
-	}
-    }
+    renderOnly ();
 }
 
 void CParticle::update (float dt) {
@@ -236,9 +406,14 @@ void CParticle::update (float dt) {
     // Update control points with mouse position
     const glm::vec2* mousePos = getScene ().getMousePositionNormalized ();
     if (mousePos) {
+	const glm::vec3 scale = m_particle.scale->value->getVec3 ();
 
 	for (auto& cp : m_controlPoints) {
 	    if (cp.linkMouse) {
+		if (m_prewarming) {
+		    cp.position = glm::vec3 (1e9f, 1e9f, 0.0f);
+		    continue;
+		}
 		// Convert mouse position from normalized [0,1] to centered screen space
 		glm::vec3 position;
 		position.x = (mousePos->x * screenWidth) - (screenWidth / 2.0f);
@@ -250,14 +425,50 @@ void CParticle::update (float dt) {
 
 		// Convert to particle local space to prevent double transformation by model matrix
 		// Both world-space and local-space CPs are handled the same way now
-		cp.position = position - m_transformedOrigin;
+		glm::vec3 localPos = position - m_transformedOrigin;
+		if (std::abs (scale.x) > 1e-6f) {
+		    localPos.x /= scale.x;
+		}
+		if (std::abs (scale.y) > 1e-6f) {
+		    localPos.y /= scale.y;
+		}
+		cp.position = localPos;
 	    }
 	}
     }
 
     // Emit particles
-    for (auto& emitter : m_emitters) {
-	emitter (m_particles, m_particleCount, dt);
+    if (!m_staticSpawnOffsets.empty ()) {
+	std::vector<uint32_t> slotCounts (m_staticSpawnOffsets.size (), 0);
+	for (uint32_t i = 0; i < m_particleCount; ++i) {
+	    const int32_t s = m_particles[i].staticSlot;
+	    if (s >= 0 && static_cast<size_t> (s) < slotCounts.size ()) {
+		slotCounts[static_cast<size_t> (s)]++;
+	    }
+	}
+	float effectiveRate = 0.0f;
+	for (const auto& e : m_particle.emitters) {
+	    effectiveRate += e.rate * m_particle.instanceOverride.rate->value->getFloat ();
+	}
+	if (effectiveRate <= 0.0f) {
+	    effectiveRate = 1.0f;
+	}
+	for (size_t s = 0; s < m_staticSpawnOffsets.size (); ++s) {
+	    if (slotCounts[s] >= m_slotMaxParticles) {
+		continue;
+	    }
+	    m_staticSlotTimers[s] += dt * effectiveRate;
+	    while (m_staticSlotTimers[s] >= 1.0f && slotCounts[s] < m_slotMaxParticles
+		   && m_particleCount < m_particles.size ()) {
+		m_staticSlotTimers[s] -= 1.0f;
+		emitSingleParticleAt (m_staticSpawnOffsets[s], static_cast<int32_t> (s));
+		slotCounts[s]++;
+	    }
+	}
+    } else if (!m_isEventFollow) {
+	for (auto& emitter : m_emitters) {
+	    emitter (m_particles, m_particleCount, dt);
+	}
     }
 
     // Update particle age
@@ -291,15 +502,10 @@ void CParticle::update (float dt) {
 		    lifetimePos * m_spritesheetFrames * animSpeed, static_cast<float> (m_spritesheetFrames - 1)
 		);
 	    } else {
-		if (m_spritesheetDuration > 0.0f) {
-		    float timeInCycle = std::fmod (p.age * animSpeed, m_spritesheetDuration);
-		    float cyclePos = timeInCycle / m_spritesheetDuration;
-		    p.frame = std::fmod (cyclePos * m_spritesheetFrames, static_cast<float> (m_spritesheetFrames));
-		} else {
-		    p.frame = std::fmod (
-			lifetimePos * m_spritesheetFrames * animSpeed, static_cast<float> (m_spritesheetFrames)
-		    );
-		}
+		p.frame = std::fmod (
+		    lifetimePos * static_cast<float> (m_spritesheetFrames) * animSpeed,
+		    static_cast<float> (m_spritesheetFrames)
+		);
 	    }
 	}
     }
@@ -318,6 +524,41 @@ void CParticle::update (float dt) {
 	}
     }
     m_particleCount = writeIdx;
+
+    // Update child particle systems
+    for (auto& child : m_children) {
+	if (child.isEventFollow) {
+	    child.system->updateEventFollow (m_particles, m_particleCount, dt, child.followOffset);
+	} else {
+	    child.system->update (dt);
+	}
+    }
+}
+
+void CParticle::updateEventFollow (
+    std::vector<ParticleInstance>& parentParticles, uint32_t parentCount, float dt, const glm::vec3& followOffset
+) {
+    float effectiveRate = 0.0f;
+    for (const auto& e : m_particle.emitters) {
+	effectiveRate += e.rate * m_particle.instanceOverride.rate->value->getFloat ();
+    }
+    if (effectiveRate <= 0.0f) {
+	effectiveRate = 1.0f;
+    }
+
+    for (uint32_t i = 0; i < parentCount; ++i) {
+	auto& parentP = parentParticles[i];
+	if (!parentP.isAlive ()) {
+	    continue;
+	}
+	parentP.followTimer += dt * effectiveRate;
+	while (parentP.followTimer >= 1.0f && m_particleCount < m_particles.size ()) {
+	    parentP.followTimer -= 1.0f;
+	    emitSingleParticleAt (parentP.position + followOffset, -1, parentP.velocity);
+	}
+    }
+
+    update (dt);
 }
 
 const Particle& CParticle::getParticle () const { return m_particle; }
@@ -1654,6 +1895,12 @@ void CParticle::setupPass () {
     }
     if (m_spritesheetFrames > 0) {
 	m_passOverride->combos["SPRITESHEET"] = 1;
+	if (const auto texture = getTexture ()) {
+	    const glm::vec4* res = texture->getResolution ();
+	    if (res->x > 0.0f && res->y > 0.0f && (res->z != res->x || res->w != res->y)) {
+		m_passOverride->combos["SPRITESHEETBLENDNPOT"] = 1;
+	    }
+	}
     }
     if (m_useTrailRenderer) {
 	m_passOverride->combos["TRAILRENDERER"] = 1;
@@ -1854,7 +2101,7 @@ void CParticle::updateMatrices () {
 }
 
 void CParticle::applyParallaxToModelMatrix () {
-    if (!getScene ().getScene ().camera.parallax.enabled
+    if (!getScene ().getScene ().camera.parallax.enabled->value->getBool ()
 	|| getScene ().getContext ().getApp ().getContext ().settings.mouse.disableparallax) {
 	return;
     }
@@ -1916,14 +2163,15 @@ void CParticle::updateParticleRenderVars () {
 	float frameHeight = 1.0f / static_cast<float> (m_spritesheetRows);
 	float textureRatio = 1.0f;
 	if (const auto texture = getTexture ()) {
-	    // Use atlas dimensions (from resolution vec4) for textureRatio, NOT getRealWidth/Height
-	    // which returns per-frame dimensions for animated textures. The shader needs the
-	    // per-frame pixel aspect ratio: (atlasH * frameHeight) / (atlasW * frameWidth).
 	    const glm::vec4* res = texture->getResolution ();
-	    float w = res->x; // atlas/GL texture width
-	    float h = res->y; // atlas/GL texture height
-	    if (w > 0.0f) {
-		textureRatio = (h * frameHeight) / (w * frameWidth);
+	    const float texW = res->x;
+	    const float texH = res->y;
+	    const float imgW = (res->z > 0.0f && res->z <= texW) ? res->z : texW;
+	    const float imgH = (res->w > 0.0f && res->w <= texH) ? res->w : texH;
+	    if (texW > 0.0f && texH > 0.0f) {
+		frameWidth = (imgW / static_cast<float> (m_spritesheetCols)) / texW;
+		frameHeight = (imgH / static_cast<float> (m_spritesheetRows)) / texH;
+		textureRatio = (texH * frameHeight) / (texW * frameWidth);
 	    }
 	}
 	m_renderVar1 = glm::vec4 (frameWidth, frameHeight, static_cast<float> (m_spritesheetFrames), textureRatio);
