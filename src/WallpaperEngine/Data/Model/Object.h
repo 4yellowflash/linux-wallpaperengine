@@ -25,6 +25,7 @@ struct ObjectData {
     std::string name;
     std::vector<int> dependencies;
     std::optional<int> parent;
+    std::optional<std::string> attachment;
     /** The point of origin of the object */
     UserSettingUniquePtr origin;
     /** Transform fields for generic scene/group objects. Typed objects keep their own transform fields. */
@@ -93,6 +94,7 @@ struct ImageAnimationLayer {
     UserSettingUniquePtr visible;
     UserSettingUniquePtr blend;
     UserSettingUniquePtr animation;
+    bool additive = false;
 };
 
 struct ImageData {
@@ -144,6 +146,21 @@ public:
     explicit Sound (ObjectData data, SoundData soundData) noexcept :
 	Object (std::move (data)), SoundData (std::move (soundData)) { };
     ~Sound () override = default;
+};
+
+struct LightData {
+    std::string light;
+    UserSettingUniquePtr color;
+    UserSettingUniquePtr intensity;
+    UserSettingUniquePtr radius;
+    UserSettingUniquePtr visible;
+};
+
+class Light : public Object, public LightData {
+public:
+    explicit Light (ObjectData data, LightData lightData) noexcept :
+	Object (std::move (data)), LightData (std::move (lightData)) { };
+    ~Light () override = default;
 };
 
 /**

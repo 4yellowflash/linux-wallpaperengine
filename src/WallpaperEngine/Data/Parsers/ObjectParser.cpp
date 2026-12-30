@@ -41,6 +41,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
 	    .name = it.require<std::string> ("name", "Object must have a name"),
 	    .dependencies = parseDependencies (it),
 	    .parent = it.optional<int> ("parent"),
+	    .attachment = it.optional<std::string> ("attachment"),
 	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
 	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
 	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
@@ -64,6 +65,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
 	    .name = name,
 	    .dependencies = parseDependencies (it),
 	    .parent = it.optional<int> ("parent"),
+	    .attachment = it.optional<std::string> ("attachment"),
 	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
 	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
 	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
@@ -80,7 +82,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
     } else if (textIt != it.end ()) {
 	return parseText (it, project, std::move (basedata));
     } else if (lightIt != it.end ()) {
-	sLog.error ("Light objects are not supported yet");
+	return parseLight (it, project, std::move (basedata));
     } else if (shapeIt != it.end ()) {
 	sLog.error ("VolumeLight objects are not supported yet");
     } else {
@@ -124,6 +126,20 @@ SoundUniquePtr ObjectParser::parseSound (const JSON& it, ObjectData base) {
 	SoundData {
 	    .playbackmode = it.optional<std::string> ("playbackmode"),
 	    .sounds = sounds,
+	}
+    );
+}
+
+LightUniquePtr ObjectParser::parseLight (const JSON& it, const Project& project, ObjectData base) {
+    const auto& properties = project.properties;
+    return std::make_unique<Light> (
+	std::move (base),
+	LightData {
+	    .light = it.optional<std::string> ("light", "point"),
+	    .color = it.color ("color", properties, Builders::ColorBuilder::White),
+	    .intensity = it.user ("intensity", properties, 1.0f),
+	    .radius = it.user ("radius", properties, 2048.0f),
+	    .visible = it.user ("visible", properties, true),
 	}
     );
 }
@@ -290,6 +306,7 @@ ImageAnimationLayerUniquePtr ObjectParser::parseAnimationLayer (const JSON& it, 
 	.visible = it.user ("visible", properties, false),
 	.blend = it.user ("blend", properties, 1.0f),
 	.animation = it.user ("animation", properties, 0),
+	.additive = it.optional<bool> ("additive", false),
     });
 }
 
@@ -386,6 +403,15 @@ ParticleUniquePtr ObjectParser::parseParticle (const JSON& it, const Project& pr
 	    }
 	}
 
+	// Parse children BEFORE deciding whether to add a default sprite renderer
+	std::vector<ParticleChild> children;
+	const auto childrenIt = particleJson.optional ("children");
+	if (childrenIt.has_value () && childrenIt->is_array ()) {
+	    for (const auto& child : *childrenIt) {
+		children.push_back (parseParticleChild (child, project));
+	    }
+	}
+
 	// Parse renderers (note: field is named "renderer" not "renderers")
 	std::vector<ParticleRenderer> renderers;
 	const auto renderersIt = particleJson.find ("renderer");
@@ -395,8 +421,8 @@ ParticleUniquePtr ObjectParser::parseParticle (const JSON& it, const Project& pr
 	    }
 	}
 
-	// Add default sprite renderer if none specified
-	if (renderers.empty ()) {
+	// Add default sprite renderer only when none is explicitly emptied on a container with children
+	if (renderers.empty () && (renderersIt == particleJson.end () || children.empty ())) {
 	    renderers.push_back (
 		ParticleRenderer {
 		    .name = "sprite",
@@ -420,15 +446,6 @@ ParticleUniquePtr ObjectParser::parseParticle (const JSON& it, const Project& pr
 	if (controlPointsIt != particleJson.end () && controlPointsIt->is_array ()) {
 	    for (const auto& cp : *controlPointsIt) {
 		controlPoints.push_back (parseParticleControlPoint (cp));
-	    }
-	}
-
-	// Parse children
-	std::vector<ParticleChild> children;
-	const auto childrenIt = particleJson.optional ("children");
-	if (childrenIt.has_value () && childrenIt->is_array ()) {
-	    for (const auto& child : *childrenIt) {
-		children.push_back (parseParticleChild (child, project));
 	    }
 	}
 
@@ -836,6 +853,9 @@ ParticleChild ObjectParser::parseParticleChild (const JSON& it, const Project& p
     if (nameIt != it.end () && nameIt->is_string ()) {
 	name = nameIt->get<std::string> ();
     }
+    if (particleFile.empty () && !name.empty ()) {
+	particleFile = name;
+    }
 
     // Helper lambda to parse vec3 fields that might be strings, arrays, single numbers, or missing
     auto parseVec3 = [&] (const char* fieldName, const glm::vec3& defaultValue) -> glm::vec3 {
@@ -882,4 +902,180 @@ ParticleInstanceOverride ObjectParser::parseParticleInstanceOverride (const JSON
 	.color = it.user ("color", properties, glm::vec3 (1.0f)),
 	.colorn = it.user ("colorn", properties, glm::vec3 (1.0f)),
     };
+}
+
+ParticleUniquePtr ObjectParser::parseChildParticle (
+    const std::string& particleFile, const Particle& parent, const Project& project,
+    const glm::vec3& childScale, const glm::vec3& childAngles
+) {
+    auto connectCopy = [] (const UserSettingUniquePtr& src) -> UserSettingUniquePtr {
+	auto out = Builders::UserSettingBuilder::fromValue (*src->value);
+	out->value->connect (src->value.get ());
+	return out;
+    };
+
+    ObjectData base {
+	.id = parent.id,
+	.name = parent.name + ":child",
+	.dependencies = {},
+	.parent = std::nullopt,
+	.attachment = std::nullopt,
+	.origin = connectCopy (parent.origin),
+	.groupScale = Builders::UserSettingBuilder::fromValue (glm::vec3 (1.0f)),
+	.groupAngles = Builders::UserSettingBuilder::fromValue (glm::vec3 (0.0f)),
+	.groupVisible = Builders::UserSettingBuilder::fromValue (true),
+    };
+
+    JSON particleJson = JSON::object ();
+    try {
+	particleJson = WallpaperEngine::Data::JSON::JSON::parse (project.assetLocator->readString (particleFile));
+    } catch (const std::exception& e) {
+	sLog.error ("Cannot load child particle file: ", particleFile, " - ", e.what ());
+	return nullptr;
+    }
+
+    std::vector<ParticleEmitter> emitters;
+    if (const auto it = particleJson.find ("emitter"); it != particleJson.end () && it->is_array ()) {
+	for (const auto& e : *it) {
+	    emitters.push_back (parseParticleEmitter (e));
+	}
+    }
+
+    std::vector<ParticleInitializerUniquePtr> initializers;
+    if (const auto it = particleJson.find ("initializer"); it != particleJson.end () && it->is_array ()) {
+	for (const auto& init : *it) {
+	    if (auto parsed = parseParticleInitializer (init, project.properties)) {
+		initializers.push_back (std::move (parsed));
+	    }
+	}
+    }
+
+    std::vector<ParticleOperatorUniquePtr> operators;
+    if (const auto it = particleJson.find ("operator"); it != particleJson.end () && it->is_array ()) {
+	for (const auto& op : *it) {
+	    if (auto parsed = parseParticleOperator (op, project.properties)) {
+		operators.push_back (std::move (parsed));
+	    }
+	}
+    }
+
+    std::vector<ParticleChild> children;
+    if (const auto it = particleJson.optional ("children"); it.has_value () && it->is_array ()) {
+	for (const auto& ch : *it) {
+	    children.push_back (parseParticleChild (ch, project));
+	}
+    }
+
+    std::vector<ParticleRenderer> renderers;
+    const auto renderersIt = particleJson.find ("renderer");
+    if (renderersIt != particleJson.end () && renderersIt->is_array ()) {
+	for (const auto& r : *renderersIt) {
+	    renderers.push_back (parseParticleRenderer (r));
+	}
+    }
+    if (renderers.empty () && (renderersIt == particleJson.end () || children.empty ())) {
+	renderers.push_back (ParticleRenderer {
+	    .name = "sprite",
+	    .length = 0.05f,
+	    .maxLength = 10.0f,
+	    .minLength = 0.0f,
+	    .subdivision = 1.0f,
+	    .segments = 4.0f,
+	    .uvScale = 1.0f,
+	    .uvScrolling = false,
+	    .uvSmoothing = true,
+	    .fadeAlpha = false,
+	    .fadeSize = false,
+	});
+    }
+
+    std::vector<ParticleControlPoint> controlPoints;
+    if (const auto it = particleJson.find ("controlpoint"); it != particleJson.end () && it->is_array ()) {
+	for (const auto& cp : *it) {
+	    controlPoints.push_back (parseParticleControlPoint (cp));
+	}
+    }
+
+    ModelUniquePtr material = nullptr;
+    if (const auto it = particleJson.find ("material"); it != particleJson.end () && it->is_string ()) {
+	try {
+	    std::string materialPath = it->get<std::string> ();
+	    auto mat = MaterialParser::load (project, materialPath);
+	    material = std::make_unique<ModelStruct> (ModelStruct {
+		.filename = materialPath,
+		.material = std::move (mat),
+		.solidlayer = false,
+		.fullscreen = false,
+		.passthrough = false,
+		.autosize = false,
+		.nopadding = false,
+		.width = std::nullopt,
+		.height = std::nullopt,
+		.puppet = std::nullopt,
+	    });
+	} catch (const std::exception& e) {
+	    sLog.error ("Cannot load child particle material: ", it->get<std::string> (), " - ", e.what ());
+	}
+    }
+
+    std::string animationMode = "sequence";
+    if (const auto it = particleJson.find ("animationmode"); it != particleJson.end () && it->is_string ()) {
+	animationMode = it->get<std::string> ();
+    }
+
+    float sequenceMultiplier = 1.0f;
+    uint32_t maxCount = 100;
+    uint32_t startTime = 0;
+    uint32_t flags = 0;
+    if (const auto it = particleJson.find ("sequencemultiplier"); it != particleJson.end () && it->is_number ()) {
+	sequenceMultiplier = it->get<float> ();
+    }
+    if (const auto it = particleJson.find ("maxcount"); it != particleJson.end () && it->is_number ()) {
+	maxCount = it->get<uint32_t> ();
+    }
+    if (const auto it = particleJson.find ("starttime"); it != particleJson.end () && it->is_number ()) {
+	startTime = it->get<uint32_t> ();
+    }
+    if (const auto it = particleJson.find ("flags"); it != particleJson.end () && it->is_number ()) {
+	flags = it->get<uint32_t> ();
+    }
+
+    auto scale = Builders::UserSettingBuilder::fromValue (parent.scale->value->getVec3 () * childScale);
+    auto angles = Builders::UserSettingBuilder::fromValue (parent.angles->value->getVec3 () + childAngles);
+
+    ParticleInstanceOverride childOverride = {
+	.enabled = connectCopy (parent.instanceOverride.enabled),
+	.alpha = connectCopy (parent.instanceOverride.alpha),
+	.size = connectCopy (parent.instanceOverride.size),
+	.lifetime = connectCopy (parent.instanceOverride.lifetime),
+	.rate = connectCopy (parent.instanceOverride.rate),
+	.speed = connectCopy (parent.instanceOverride.speed),
+	.count = connectCopy (parent.instanceOverride.count),
+	.color = connectCopy (parent.instanceOverride.color),
+	.colorn = connectCopy (parent.instanceOverride.colorn),
+    };
+
+    return std::make_unique<Particle> (
+	std::move (base),
+	ParticleData {
+	    .scale = std::move (scale),
+	    .angles = std::move (angles),
+	    .visible = connectCopy (parent.visible),
+	    .parallaxDepth = connectCopy (parent.parallaxDepth),
+	    .particleFile = particleFile,
+	    .animationMode = std::move (animationMode),
+	    .sequenceMultiplier = sequenceMultiplier,
+	    .maxCount = maxCount,
+	    .startTime = startTime,
+	    .flags = flags,
+	    .material = std::move (material),
+	    .emitters = std::move (emitters),
+	    .initializers = std::move (initializers),
+	    .operators = std::move (operators),
+	    .renderers = std::move (renderers),
+	    .controlPoints = std::move (controlPoints),
+	    .children = std::move (children),
+	    .instanceOverride = std::move (childOverride),
+	}
+    );
 }

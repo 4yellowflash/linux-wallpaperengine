@@ -16,6 +16,10 @@ using namespace WallpaperEngine::Data::Model;
 class ObjectParser {
 public:
     static ObjectUniquePtr parse (const JSON& it, const Project& project);
+    static ParticleUniquePtr parseChildParticle (
+	const std::string& particleFile, const Particle& parent, const Project& project,
+	const glm::vec3& childScale, const glm::vec3& childAngles
+    );
 
 private:
     static std::vector<int> parseDependencies (const JSON& it);
@@ -24,6 +28,7 @@ private:
     parseImage (const JSON& it, const Project& project, ObjectData base, const std::string& image);
     static ParticleUniquePtr parseParticle (const JSON& it, const Project& project, ObjectData base);
     static TextUniquePtr parseText (const JSON& it, const Project& project, ObjectData base);
+    static LightUniquePtr parseLight (const JSON& it, const Project& project, ObjectData base);
     static std::vector<ImageEffectUniquePtr> parseEffects (const JSON& it, const Project& project);
     static ImageEffectUniquePtr parseEffect (const JSON& it, const Project& project);
     static std::vector<ImageEffectPassOverrideUniquePtr>
