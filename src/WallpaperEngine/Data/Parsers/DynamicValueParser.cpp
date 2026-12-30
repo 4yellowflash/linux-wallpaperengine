@@ -16,6 +16,23 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
 	const auto script = data.optional ("script");
 	valueIt = data.require ("value", "User setting must have a value");
 
+	const auto animation = data.optional ("animation");
+	if (animation.has_value () && animation->is_object ()) {
+	    const auto options = animation->optional ("options");
+	    const bool startPaused = options.has_value () && options->is_object ()
+		&& options->optional ("startpaused", false);
+	    if (startPaused) {
+		const auto preview = animation->optional ("previewvalue");
+		const auto c0 = animation->optional ("c0");
+		if (preview.has_value () && !preview->is_null ()) {
+		    valueIt = *preview;
+		} else if (c0.has_value () && c0->is_array () && !c0->empty () && (*c0)[0].is_object ()
+			   && (*c0)[0].contains ("value")) {
+		    valueIt = (*c0)[0]["value"];
+		}
+	    }
+	}
+
 	if (script.has_value () && !script->is_null ()) {
 	    scriptSource = script->get<std::string> ();
 	    scriptPropsJson = data.optional ("scriptproperties");

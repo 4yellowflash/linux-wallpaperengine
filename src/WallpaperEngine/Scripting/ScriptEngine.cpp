@@ -115,7 +115,6 @@ static void jsToDynamicValue (JSContext* ctx, JSValue val, DynamicValue& source)
     int tag = JS_VALUE_GET_TAG (val);
 
     if (tag == JS_TAG_UNDEFINED || tag == JS_TAG_UNINITIALIZED || tag == JS_TAG_NULL) {
-	source.update (DynamicValue::UpdateSource::Script);
 	return;
     }
 
@@ -126,6 +125,7 @@ static void jsToDynamicValue (JSContext* ctx, JSValue val, DynamicValue& source)
 
     if (tag == JS_TAG_BOOL) {
 	source.update (static_cast<bool> (JS_VALUE_GET_BOOL (val)), DynamicValue::UpdateSource::Script);
+	return;
     }
 
     if (JS_TAG_IS_FLOAT64 (tag)) {
@@ -578,36 +578,89 @@ void ScriptEngine::queueScript (const std::string& key, DynamicValue& currentVal
 	return;
     }
 
-    // load the script and store it
-    JSValue module = JS_Eval (this->m_context, source->c_str (), source->size (), key.c_str (), JS_EVAL_TYPE_MODULE);
+    // compile the ES module first so we can obtain its namespace object and
+    // run module initialization with m_runningModule & thisLayer already set
+    JSValue compiled = JS_Eval (
+	this->m_context, source->c_str (), source->size (), key.c_str (),
+	JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+    );
+
+    if (JS_IsException (compiled)) {
+	JSValue exc = JS_GetException (this->m_context);
+	JS_FreeValue (this->m_context, exc);
+	JS_FreeValue (this->m_context, compiled);
+	return;
+    }
+
+    auto* moduleDef = static_cast<JSModuleDef*> (JS_VALUE_GET_PTR (compiled));
 
     auto inserted = this->m_scriptModules.emplace (
 	key,
 	LoadedModule {
 	    .value = currentValue,
-	    .module = module,
+	    .module = JS_UNDEFINED,
+	    .object = &object,
 	}
     );
 
     if (!inserted.second) {
+	JS_FreeValue (this->m_context, compiled);
 	return;
     }
 
     JS_SetPropertyStr (this->m_context, this->m_globalThis, "thisLayer", this->m_adapters.object->instantiate (object));
-
-    // script properties do not need update as they're connected directly to the source data
     this->m_runningModule = &inserted.first->second;
+
+    JSValue evalRes = JS_EvalFunction (this->m_context, compiled);
+    if (JS_IsException (evalRes)) {
+	JSValue exc = JS_GetException (this->m_context);
+	JS_FreeValue (this->m_context, exc);
+	JS_FreeValue (this->m_context, evalRes);
+	this->m_runningModule = nullptr;
+	this->m_scriptModules.erase (inserted.first);
+	return;
+    }
+    JS_FreeValue (this->m_context, evalRes);
+
+    JSValue ns = JS_GetModuleNamespace (this->m_context, moduleDef);
+    if (JS_IsException (ns)) {
+	JSValue exc = JS_GetException (this->m_context);
+	JS_FreeValue (this->m_context, exc);
+	JS_FreeValue (this->m_context, ns);
+	this->m_runningModule = nullptr;
+	this->m_scriptModules.erase (inserted.first);
+	return;
+    }
+
+    inserted.first->second.module = ns;
+
+    // run init() if exported
+    {
+	JSValue initArgs[] = { this->dynamicToJs (currentValue) };
+	JSValue initResult = this->call (ns, 1, initArgs, "init");
+	if (JS_IsException (initResult)) {
+	    JSValue exc = JS_GetException (this->m_context);
+	    JS_FreeValue (this->m_context, exc);
+	} else {
+	    jsToDynamicValue (this->m_context, initResult, currentValue);
+	}
+	JS_FreeValue (this->m_context, initResult);
+	JS_FreeValue (this->m_context, initArgs[0]);
+    }
 
     // check if there's an update method and run it
     JSValue args[] = { this->dynamicToJs (currentValue) };
-    JSValue result = this->call (module, 1, args, "update");
+    JSValue result = this->call (ns, 1, args, "update");
 
     ScopeGuard guard2 ([this, args, result] () {
 	JS_FreeValue (this->m_context, result);
 	JS_FreeValue (this->m_context, args[0]);
+	this->m_runningModule = nullptr;
     });
 
     if (JS_IsException (result)) {
+	JSValue exc = JS_GetException (this->m_context);
+	JS_FreeValue (this->m_context, exc);
 	return;
     }
 
@@ -623,6 +676,11 @@ void ScriptEngine::tick () {
     // run all update methods
     for (auto& module : this->m_scriptModules | std::views::values) {
 	this->m_runningModule = &module;
+	if (module.object != nullptr) {
+	    JS_SetPropertyStr (
+		this->m_context, this->m_globalThis, "thisLayer", this->m_adapters.object->instantiate (*module.object)
+	    );
+	}
 
 	JSValue args[] = { this->dynamicToJs (module.value) };
 	JSValue result = this->call (module.module, 1, args, "update");
@@ -632,11 +690,14 @@ void ScriptEngine::tick () {
 	});
 
 	if (JS_IsException (result)) {
+	    JSValue exc = JS_GetException (this->m_context);
+	    JS_FreeValue (this->m_context, exc);
 	    continue;
 	}
 
 	jsToDynamicValue (this->m_context, result, module.value);
     }
+    this->m_runningModule = nullptr;
 }
 
 void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {

@@ -3,6 +3,7 @@
 #include "WallpaperEngine/Logging/Log.h"
 #include <exception>
 #include <regex>
+#include <set>
 #include <stack>
 #include <string>
 #include <utility>
@@ -82,6 +83,48 @@ void ShaderUnit::preprocess () {
     this->preprocessRequires ();
     this->preprocessVariables ();
 
+    // Comment out unmatched #endif directives (HLSL ignores them, glslang rejects them)
+    {
+	std::istringstream iss (this->m_preprocessed);
+	std::string line;
+	std::string result;
+	result.reserve (this->m_preprocessed.size () + 32);
+	int depth = 0;
+	bool firstLine = true;
+	while (std::getline (iss, line)) {
+	    if (!firstLine) {
+		result.push_back ('\n');
+	    }
+	    firstLine = false;
+	    const size_t firstNonWs = line.find_first_not_of (" \t");
+	    if (firstNonWs != std::string::npos && line[firstNonWs] == '#') {
+		const size_t dirStart = line.find_first_not_of (" \t", firstNonWs + 1);
+		if (dirStart != std::string::npos) {
+		    const std::string_view rest (line.data () + dirStart, line.size () - dirStart);
+		    if (rest.starts_with ("if")) {
+			// matches #if, #ifdef, #ifndef
+			const size_t afterIf = (rest.starts_with ("ifndef") ? 6 : (rest.starts_with ("ifdef") ? 5 : 2));
+			if (afterIf == rest.size () || rest[afterIf] == ' ' || rest[afterIf] == '\t'
+			    || rest[afterIf] == '(' || rest[afterIf] == '\r') {
+			    depth++;
+			}
+		    } else if (rest.starts_with ("endif")) {
+			if (depth > 0) {
+			    depth--;
+			} else {
+			    line.insert (firstNonWs, "// ");
+			}
+		    }
+		}
+	    }
+	    result += line;
+	}
+	if (!this->m_preprocessed.empty () && this->m_preprocessed.back () == '\n') {
+	    result.push_back ('\n');
+	}
+	this->m_preprocessed = std::move (result);
+    }
+
     // replace gl_FragColor with the equivalent
     const std::string from = "gl_FragColor";
     const std::string to = "out_FragColor";
@@ -100,7 +143,7 @@ void ShaderUnit::preprocessVariables () {
 	std::string line = this->m_preprocessed.substr (start, end - start);
 	const size_t combo = line.find ("// [COMBO] ");
 	const size_t uniform = line.find ("uniform ");
-	const size_t comment = line.find ("// ");
+	const size_t comment = line.find ("//");
 	const size_t semicolon = line.find (';');
 
 	if (combo != std::string::npos) {
@@ -111,6 +154,12 @@ void ShaderUnit::preprocessVariables () {
 	    // this needs further refining as it's not taking into account block comments
 	    semicolon < comment
 	) {
+	    const size_t jsonStart = line.find_first_not_of (" \t", comment + 2);
+	    if (jsonStart == std::string::npos || line[jsonStart] != '{') {
+		start = end + 1;
+		continue;
+	    }
+
 	    // uniforms with comments should never have a value assigned, use this fact to detect the required parts
 	    const size_t last_space = line.find_last_of (' ', semicolon);
 
@@ -121,7 +170,7 @@ void ShaderUnit::preprocessVariables () {
 		    // extract type and name
 		    std::string type = line.substr (previous_space + 1, last_space - previous_space - 1);
 		    std::string name = line.substr (last_space + 1, semicolon - last_space - 1);
-		    std::string json = line.substr (comment + 2);
+		    std::string json = line.substr (jsonStart);
 
 		    this->parseParameterConfiguration (type, name, json);
 		}
@@ -151,7 +200,16 @@ void ShaderUnit::preprocessIncludes () {
 	    content += "// begin of include from file ";
 	    content += filename;
 	    content += "\n";
-	    content += this->m_assetLocator.includeShader (filename);
+	    if (filename == "common_softblending.h") {
+		content += "#ifdef SOFTBLEND_DEPTH_SAMPLER\n";
+		content += this->m_assetLocator.includeShader (filename);
+		content += "\n#endif\n";
+	    } else if (filename == "common_blending.h") {
+		content += this->m_assetLocator.includeShader (filename);
+		content += "\nvec3 ApplyBlending(const int blendMode, in vec3 A, in vec3 B, in vec3 opacity) { return ApplyBlending(blendMode, A, B, opacity.x); }\n";
+	    } else {
+		content += this->m_assetLocator.includeShader (filename);
+	    }
 	    content += "\n// end of included from file ";
 	    content += filename;
 	    content += "\n";
@@ -377,7 +435,31 @@ std::string ShaderUnit::generateLightingV1 () const {
 }
 
 std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) const {
-    if (this->m_type != GLSLContext::UnitType_Vertex || this->m_link == nullptr) {
+    if (this->m_link == nullptr) {
+	return source;
+    }
+
+    if (this->m_type == GLSLContext::UnitType_Fragment) {
+	const std::regex vertexVec4TexCoord (R"(\bvarying\s+vec4\s+v_TexCoord\s*;)");
+	const std::regex fragmentVec2TexCoord (R"(\bvarying\s+vec2\s+v_TexCoord\s*;)");
+	const std::regex usesZW (R"(\bv_TexCoord\.[xyzwrgba]*[zw][xyzwrgba]*\b)");
+	std::smatch declMatch;
+	if (std::regex_search (this->m_link->m_preprocessed, vertexVec4TexCoord)
+	    && std::regex_search (source, declMatch, fragmentVec2TexCoord)
+	    && std::regex_search (source, usesZW)) {
+	    const std::string replacement = "varying vec4 v_TexCoord;";
+	    const size_t declPos = static_cast<size_t> (declMatch.position ());
+	    source.replace (declPos, static_cast<size_t> (declMatch.length ()), replacement);
+	    const size_t afterDecl = declPos + replacement.length ();
+	    const std::string tail
+		= std::regex_replace (source.substr (afterDecl), std::regex (R"(\bv_TexCoord\b(?!\.))"), "v_TexCoord.xy");
+	    source.replace (afterDecl, source.size () - afterDecl, tail);
+	    sLog.out ("Upgraded fragment varying v_TexCoord to vec4 in ", this->m_file);
+	}
+	return source;
+    }
+
+    if (this->m_type != GLSLContext::UnitType_Vertex) {
 	return source;
     }
 
@@ -391,7 +473,10 @@ std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) con
 	linkedOffset += varyingMatch.position () + varyingMatch.length ();
 
 	const std::regex vertexVec2Decl ("\\bvarying\\s+vec2\\s+" + name + "\\s*;");
-	if (!std::regex_search (source, vertexVec2Decl)) {
+	const std::regex vertexVec4Decl ("\\bvarying\\s+vec4\\s+" + name + "\\s*;");
+	const std::regex fragmentVec2Decl ("\\bvarying\\s+vec2\\s+" + name + "\\s*;");
+	if (!std::regex_search (source, vertexVec2Decl) || std::regex_search (source, vertexVec4Decl)
+	    || std::regex_search (linked, fragmentVec2Decl)) {
 	    continue;
 	}
 
@@ -417,6 +502,84 @@ std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) con
 std::string ShaderUnit::applyFragmentTexCoordCompatibility (std::string source) const {
     if (this->m_type != GLSLContext::UnitType_Fragment) {
 	return source;
+    }
+
+    const std::regex texCoordAssign (R"(\bv_TexCoord\b(?:\.[xyzwrgba]{1,4})?\s*(?:[+\-*/%]=|=(?!=)))");
+    if (std::regex_search (source, texCoordAssign)) {
+	const std::regex texCoordDecl (R"(\bvarying\s+(vec[234])\s+v_TexCoord\s*;)");
+	std::smatch declMatch;
+	if (std::regex_search (source, declMatch, texCoordDecl)) {
+	    const std::string varType = declMatch[1].str ();
+	    const std::regex mainRegex (R"(\bvoid\s+main\s*\(\s*\)\s*\{)");
+	    std::smatch mainMatch;
+	    if (std::regex_search (source, mainMatch, mainRegex)) {
+		const size_t bodyStart = mainMatch.position () + mainMatch.length ();
+		std::string body = source.substr (bodyStart);
+		body = std::regex_replace (body, std::regex (R"(\bv_TexCoord\b)"), "_lwe_v_TexCoord");
+		source.replace (
+		    bodyStart, source.size () - bodyStart,
+		    "\n\t" + varType + " _lwe_v_TexCoord = v_TexCoord;\n" + body
+		);
+		sLog.out ("Applied fragment mutable v_TexCoord compatibility in ", this->m_file);
+	    }
+	}
+    }
+
+    // Handle HLSL implicit vec4 -> vec2 truncation in (v_TexCoord.xy op (...vec4...))
+    {
+	std::set<std::string> vec4Vars;
+	const std::regex vec4Decl (R"(\bvec4\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+	std::smatch vm;
+	size_t voff = 0;
+	while (std::regex_search (source.cbegin () + static_cast<std::ptrdiff_t> (voff), source.cend (), vm, vec4Decl)) {
+	    const std::string name = vm[1].str ();
+	    if (name != "out_FragColor" && name != "gl_FragColor" && name != "v_TexCoord"
+		&& name != "_lwe_v_TexCoord") {
+		vec4Vars.insert (name);
+	    }
+	    voff += static_cast<size_t> (vm.position () + vm.length ());
+	}
+
+	if (!vec4Vars.empty ()) {
+	    const std::regex exprRegex (R"(((?:v_TexCoord|_lwe_v_TexCoord)\.xy\s*[-+*/]\s*)(\([^;)]+\))(?!\.))");
+	    std::smatch em;
+	    size_t eoff = 0;
+	    bool changed = false;
+	    while (std::regex_search (
+		source.cbegin () + static_cast<std::ptrdiff_t> (eoff), source.cend (), em, exprRegex
+	    )) {
+		const std::string paren = em[2].str ();
+		bool hasVec4 = false;
+		for (const auto& name : vec4Vars) {
+		    const std::regex idRegex ("\\b" + name + "\\b(?!\\.)");
+		    if (std::regex_search (paren, idRegex)) {
+			hasVec4 = true;
+			break;
+		    }
+		}
+		const size_t pos = eoff + static_cast<size_t> (em.position ());
+		if (hasVec4) {
+		    const std::string repl = em[1].str () + paren + ".xy";
+		    source.replace (pos, static_cast<size_t> (em.length ()), repl);
+		    eoff = pos + repl.length ();
+		    changed = true;
+		} else {
+		    eoff = pos + static_cast<size_t> (em.length ());
+		}
+	    }
+	    if (changed) {
+		sLog.out ("Applied fragment vec4->vec2 truncation compatibility in ", this->m_file);
+	    }
+	}
+    }
+
+    // Handle HLSL implicit vec3 x = vec4(...); truncation
+    {
+	const std::regex vec3FromVec4 (R"(\bvec3\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(vec4\s*\([^;]+\))\s*;)");
+	if (std::regex_search (source, vec3FromVec4)) {
+	    source = std::regex_replace (source, vec3FromVec4, "vec3 $1 = ($2).xyz;");
+	    sLog.out ("Applied fragment vec4->vec3 truncation compatibility in ", this->m_file);
+	}
     }
 
     const std::regex texCoordBeforeCast2 (R"(\bv_TexCoord\b(\s*[-+*/]\s*CAST2\s*\())");
@@ -711,6 +874,10 @@ const std::string& ShaderUnit::compile () {
 		addedCombos.emplace (uppercase, true);
 	    }
 	}
+    }
+
+    if (std::regex_search (this->m_preprocessed, std::regex (R"(\bfloat\s+log10\s*\()"))) {
+	this->m_final += "#undef log10\n";
     }
 
     // this should be the rest of the shader

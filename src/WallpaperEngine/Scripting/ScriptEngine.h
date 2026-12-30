@@ -47,6 +47,7 @@ public:
     struct LoadedModule {
 	DynamicValue& value;
 	JSValue module;
+	ScriptableObject* object = nullptr;
     };
     struct JSObjectAdapters {
 	std::unique_ptr<Adapters::VectorAdapter<4>> vec4;
